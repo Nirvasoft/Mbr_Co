@@ -1,0 +1,28 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!--
+  TODO: Replace all placeholder values below with your real Firebase project credentials.
+  Download the real file from: Firebase Console → Project Settings → Your Apps → iOS App → GoogleService-Info.plist
+-->
+<plist version="1.0">
+<dict>
+  <key>CLIENT_ID</key>
+  <string>TODO_REPLACE_WITH_CLIENT_ID</string>
+  <key>REVERSED_CLIENT_ID</key>
+  <string>TODO_REPLACE_WITH_REVERSED_CLIENT_ID</string>
+  <key>BUNDLE_ID</key>
+  <string>com.membercoo.memberCooMobile</string>
+  <key>PROJECT_ID</key>
+  <string>TODO_REPLACE_WITH_PROJECT_ID</string>
+  <key>STORAGE_BUCKET</key>
+  <string>TODO_REPLACE_WITH_PROJECT_ID.appspot.com</string>
+  <key>GCM_SENDER_ID</key>
+  <string>TODO_REPLACE_WITH_GCM_SENDER_ID</string>
+  <key>GOOGLE_APP_ID</key>
+  <string>TODO_REPLACE_WITH_IOS_APP_ID</string>
+  <key>API_KEY</key>
+  <string>TODO_REPLACE_WITH_IOS_API_KEY</string>
+  <key>IS_GCM_ENABLED</key>
+  <true/>
+</dict>
+</plist>

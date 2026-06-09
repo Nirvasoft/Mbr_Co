@@ -1,0 +1,2213 @@
+// ============================================================
+// schema.prisma — COO/eCO Issuance System
+// Module A: Authentication & Identity
+// ============================================================
+
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+// ============================================================
+// ENUMS
+// ============================================================
+
+enum MfaMethod {
+  TOTP
+  SMS
+  EMAIL
+  WEBAUTHN
+}
+
+enum DeviceType {
+  DESKTOP
+  MOBILE
+  TABLET
+  API
+}
+
+enum OtpType {
+  NUMERIC
+  ALPHANUMERIC
+}
+
+enum OtpPurpose {
+  LOGIN
+  MFA_ENROLL
+  PASSWORD_RESET
+  EMAIL_VERIFY
+  PHONE_VERIFY
+}
+
+// ============================================================
+// MODELS
+// ============================================================
+
+model Tenant {
+  id        String   @id @default(uuid())
+  code      String   @unique
+  name      String
+  domain    String?  @unique
+  isActive  Boolean  @default(true)
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  users         User[]
+  sessions      UserSession[]
+  auditLogs     AuditLog[]
+  organizations Organization[]
+  config        TenantConfig?          // Module 16
+}
+
+// ── Module 16: Tenant Configuration ────────────────────────────────────────
+
+model TenantConfig {
+  id                String    @id @default(uuid())
+  tenantId          String    @unique
+  branding          Json      @default("{}")  // { logo, primaryColor, appName, domain }
+  features          Json      @default("{}")  // Feature flags per tenant
+  cooTypes          CooType[]
+  defaultLanguage   String    @default("en")
+  supportedLang     String[]  @default(["en"])
+  timeZone          String    @default("Asia/Singapore")
+  currency          String    @default("SGD")
+  country           String    @default("SG")
+  subscriptionPlan  String    @default("BASIC")
+  subscriptionExpiry DateTime?
+  customDomain      String?
+  ssoConfig         Json?     // SSO provider configuration
+  emailConfig       Json?     // SMTP config override
+  paymentConfig     Json?     // Payment gateway config
+  apiRateLimit      Int       @default(1000)
+  storageQuotaGb    Int       @default(50)
+  updatedAt         DateTime  @updatedAt
+
+  tenant            Tenant    @relation(fields: [tenantId], references: [id])
+}
+
+// ── Module 16: Federation (cross-tenant groupings) ──────────────────────────
+
+model Federation {
+  id        String             @id @default(uuid())
+  name      String
+  code      String             @unique
+  type      FederationType
+  isActive  Boolean            @default(true)
+  config    Json               @default("{}")
+  createdAt DateTime           @default(now())
+
+  tenants   FederationTenant[]
+}
+
+model FederationTenant {
+  federationId String
+  tenantId     String
+  role         FederationRole  @default(MEMBER)
+  joinedAt     DateTime        @default(now())
+
+  federation   Federation      @relation(fields: [federationId], references: [id])
+
+  @@id([federationId, tenantId])
+}
+
+enum FederationType {
+  ASEAN_SINGLE_WINDOW
+  NATIONAL_PLATFORM
+  CHAMBER_NETWORK
+}
+
+enum FederationRole {
+  ADMIN
+  MEMBER
+  OBSERVER
+}
+
+
+model User {
+  id                  String    @id @default(uuid())
+  tenantId            String
+  email               String
+  phone               String?
+  passwordHash        String?
+  firstName           String
+  lastName            String
+  displayName         String?
+  avatarUrl           String?
+  isActive            Boolean   @default(true)
+  isEmailVerified     Boolean   @default(false)
+  isPhoneVerified     Boolean   @default(false)
+  mfaEnabled          Boolean   @default(false)
+  mfaSecret           String?
+  mfaMethod           MfaMethod @default(TOTP)
+  failedLoginCount    Int       @default(0)
+  lockedUntil         DateTime?
+  lastLoginAt         DateTime?
+  lastLoginIp         String?
+  passwordChangedAt    DateTime?
+  mustChangePassword   Boolean   @default(false)
+  passwordResetToken   String?   @unique  // SHA-256 hash of reset token
+  passwordResetExpiry  DateTime?
+  mfaBackupCodes       String[]  // hashed backup codes
+  ssoProvider          String?
+  ssoSubject           String?
+  createdAt            DateTime  @default(now())
+  updatedAt            DateTime  @updatedAt
+
+  tenant          Tenant            @relation(fields: [tenantId], references: [id])
+  sessions        UserSession[]
+  roles           UserRole[]
+  mfaTokens       MfaToken[]
+  devices         UserDevice[]
+  apiKeys         ApiKey[]
+  auditLogs       AuditLog[]
+  passwordHistory PasswordHistory[]
+  organizations   OrganizationUser[]
+
+  @@unique([tenantId, email])
+  @@index([email])
+  @@index([tenantId])
+}
+
+model Role {
+  id          String   @id @default(uuid())
+  tenantId    String                          // required per spec (null=system was old pattern)
+  code        String
+  name        String
+  description String?
+  level       Int      @default(0)            // 0=lowest, 100=super-admin
+  isSystem    Boolean  @default(false)        // system roles cannot be deleted
+  isActive    Boolean  @default(true)
+  permissions String[]                        // kept for backward compat (legacy flag array)
+  createdAt   DateTime @default(now())
+  updatedAt   DateTime @updatedAt
+
+  userRoles       UserRole[]
+  rolePermissions RolePermission[]
+
+  @@unique([tenantId, code])
+  @@index([tenantId, isActive])
+}
+
+model Permission {
+  id          String   @id @default(uuid())
+  tenantId    String
+  code        String   // e.g. "applications.approve"
+  module      String   // e.g. "APPLICATIONS"
+  action      String   // e.g. "READ", "CREATE", "APPROVE"
+  description String?
+  isSystem    Boolean  @default(true)
+
+  rolePermissions RolePermission[]
+
+  @@unique([tenantId, code])
+  @@index([tenantId, module])
+}
+
+model RolePermission {
+  roleId       String
+  permissionId String
+
+  role       Role       @relation(fields: [roleId],       references: [id], onDelete: Cascade)
+  permission Permission @relation(fields: [permissionId], references: [id], onDelete: Cascade)
+
+  @@id([roleId, permissionId])
+}
+
+model UserRole {
+  id         String    @id @default(uuid())
+  userId     String
+  roleId     String
+  tenantId   String
+  orgId      String?                          // org-scoped assignment
+  assignedBy String?
+  grantedBy  String?                          // legacy alias
+  grantedAt  DateTime  @default(now())
+  assignedAt DateTime  @default(now())
+  expiresAt  DateTime?
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+  role Role @relation(fields: [roleId], references: [id], onDelete: Cascade)
+
+  @@unique([userId, roleId, tenantId])
+  @@index([tenantId, roleId])
+  @@index([userId, tenantId])
+}
+
+model UserSession {
+  id               String    @id @default(uuid())
+  userId           String
+  tenantId         String
+  tokenHash        String    @unique
+  refreshTokenHash String?   @unique
+  deviceId         String?
+  ipAddress        String
+  userAgent        String?
+  geoLocation      Json?
+  isActive         Boolean   @default(true)
+  expiresAt        DateTime
+  refreshExpiresAt DateTime?
+  createdAt        DateTime  @default(now())
+  lastActivityAt   DateTime  @default(now())
+  revokedAt        DateTime?
+  revokedReason    String?
+
+  user   User        @relation(fields: [userId], references: [id], onDelete: Cascade)
+  tenant Tenant      @relation(fields: [tenantId], references: [id])
+  device UserDevice? @relation(fields: [deviceId], references: [id])
+
+  @@index([tokenHash])
+  @@index([userId])
+  @@index([tenantId])
+}
+
+model UserDevice {
+  id                String     @id @default(uuid())
+  userId            String
+  deviceFingerprint String
+  deviceName        String?
+  deviceType        DeviceType
+  osName            String?
+  osVersion         String?
+  browserName       String?
+  browserVersion    String?
+  ipAddress         String
+  isTrusted         Boolean    @default(false)
+  trustedAt         DateTime?
+  lastSeenAt        DateTime   @default(now())
+  createdAt         DateTime   @default(now())
+
+  user     User          @relation(fields: [userId], references: [id], onDelete: Cascade)
+  sessions UserSession[]
+
+  @@unique([userId, deviceFingerprint])
+}
+
+model MfaToken {
+  id        String     @id @default(uuid())
+  userId    String
+  code      String
+  type      OtpType
+  purpose   OtpPurpose
+  isUsed    Boolean    @default(false)
+  expiresAt DateTime
+  createdAt DateTime   @default(now())
+  usedAt    DateTime?
+  ipAddress String?
+
+  failedAttempts Int     @default(0)  // brute-force protection
+  lockedAt       DateTime?            // locked after max attempts
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId, code])
+  @@index([userId, purpose, isUsed])
+}
+
+model PasswordHistory {
+  id           String   @id @default(uuid())
+  userId       String
+  passwordHash String
+  createdAt    DateTime @default(now())
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+}
+
+model ApiKey {
+  id          String    @id @default(uuid())
+  userId      String?
+  tenantId    String
+  name        String
+  keyHash     String    @unique
+  keyPrefix   String
+  scopes      String[]
+  isActive    Boolean   @default(true)
+  expiresAt   DateTime?
+  lastUsedAt  DateTime?
+  createdAt   DateTime  @default(now())
+  revokedAt   DateTime?
+  ipWhitelist String[]
+
+  user User? @relation(fields: [userId], references: [id])
+}
+
+model OAuthClient {
+  id           String   @id @default(uuid())
+  tenantId     String
+  clientId     String   @unique
+  clientSecret String
+  name         String
+  redirectUris String[]
+  scopes       String[]
+  grantTypes   String[]
+  isActive     Boolean  @default(true)
+  createdAt    DateTime @default(now())
+}
+
+model AuditLog {
+  id          String   @id @default(uuid())
+  tenantId    String
+  userId      String?
+  orgId       String?                          // org context
+  action      String                           // e.g. "APPLICATION_APPROVED"
+  entityType  String?                          // e.g. "CooApplication"
+  entityId    String?                          // entity primary key
+  resource    String?                          // legacy alias for entityType
+  resourceId  String?                          // legacy alias for entityId
+  oldValues   Json?                            // before-state snapshot
+  newValues   Json?                            // after-state snapshot
+  metadata    Json?                            // extra context
+  ipAddress   String?
+  userAgent   String?
+  sessionId   String?
+  createdAt   DateTime @default(now())
+
+  tenant Tenant @relation(fields: [tenantId], references: [id])
+  user   User?  @relation(fields: [userId],   references: [id])
+
+  @@index([tenantId, entityType, entityId])
+  @@index([tenantId, userId, createdAt])
+  @@index([tenantId, action])
+  @@index([createdAt])
+}
+
+// ============================================================
+// MODULE B — Organization / Exporter Management
+// ============================================================
+
+enum OrgType {
+  COMPANY
+  BRANCH
+  SUBSIDIARY
+  INDIVIDUAL
+}
+
+enum OrgStatus {
+  PENDING_KYC
+  ACTIVE
+  SUSPENDED
+  BLACKLISTED
+  DISSOLVED
+}
+
+enum RiskLevel {
+  LOW
+  MEDIUM
+  HIGH
+  CRITICAL
+}
+
+enum AddressType {
+  REGISTERED
+  MAILING
+  OPERATIONAL
+}
+
+enum OrgDocType {
+  // ---- Standard (spec) ----
+  BIZREG        // Business Registration Certificate (SG ACRA / Generic)
+  ACRA          // ACRA BizFile+ printout (Singapore)
+  MOA           // Memorandum of Association
+  AOA           // Articles of Association
+  PASSPORT_IC   // Passport or National ID
+  BANKSTATEMENT // Bank statement (3 months)
+  FINANCIALS    // Audited financial statements
+  EXPORTLICENCE // Export licence
+  // ---- Myanmar extensions (approved deviation from spec) ----
+  DICA          // DICA Company Registration Certificate (Myanmar)
+  MYCO          // MyCO online registration printout (Myanmar)
+  TAX_COMPLIANCE // IRD Tax Compliance Certificate (Myanmar)
+  OTHER
+}
+
+enum KycStatus {
+  PENDING
+  IN_REVIEW
+  APPROVED
+  REJECTED
+  EXPIRED
+}
+
+enum WatchlistType {
+  BLACKLIST
+  WATCHLIST
+  SANCTIONS
+}
+
+enum OrgRole {
+  ORG_OWNER
+  ORG_ADMIN
+  ORG_MEMBER
+  ORG_VIEWER
+}
+
+
+model Organization {
+  id                   String    @id @default(uuid())
+  tenantId             String
+  parentId             String?
+  type                 OrgType   @default(COMPANY)
+  registrationNumber   String?
+  uen                  String?
+  taxId                String?
+  legalName            String
+  tradeName            String?
+  countryCode          String
+  incorporationDate    DateTime?
+  businessType         String?
+  industryCode         String?
+  status               OrgStatus @default(PENDING_KYC)
+  riskScore            Float?    @default(0)
+  riskLevel            RiskLevel @default(LOW)
+  isBlacklisted        Boolean   @default(false)
+  blacklistReason      String?
+  blacklistedAt        DateTime?
+  exportLicenseNo      String?
+  exportLicenseExpiry  DateTime?
+  createdAt            DateTime  @default(now())
+  updatedAt            DateTime  @updatedAt
+  deletedAt            DateTime?
+
+  tenant          Tenant              @relation(fields: [tenantId], references: [id])
+  parent          Organization?       @relation("BranchTree", fields: [parentId], references: [id])
+  branches        Organization[]      @relation("BranchTree")
+  users           OrganizationUser[]
+  addresses       OrgAddress[]
+  contactPersons  ContactPerson[]
+  signatories     AuthorizedSignatory[]
+  documents       OrgDocument[]
+  kycRecords      KycRecord[]
+  watchlistEntries WatchlistEntry[]
+  // Module C relations (populated when Membership module is added)
+  memberships     Membership[]
+  // Module 3 relations (populated when COO Form Engine is added)
+  cooApplications CooApplication[]
+  riskScoreHistory RiskScoreHistory[]
+
+  @@index([tenantId, uen])
+  @@index([tenantId, registrationNumber])
+  @@index([tenantId, status])
+}
+
+// ============================================================
+// Module C — Membership Management (Phase 1)
+// ============================================================
+
+model MembershipTier {
+  id             String   @id @default(uuid())
+  tenantId       String
+  code           String   // e.g. "BASIC", "PREMIUM", "CORPORATE"
+  name           String
+  description    String?
+  level          Int      // 1=basic, 2=premium, 3=corporate
+  annualFee      Decimal  @db.Decimal(12,2)
+  currency       String   @default("SGD")
+  validityMonths Int      @default(12)
+  maxCooPerMonth Int?     // null = unlimited
+  autoApproval   Boolean  @default(false)
+  features       Json     // JSON array of feature codes
+  isActive       Boolean  @default(true)
+  sortOrder      Int      @default(0)
+  createdAt      DateTime @default(now())
+  updatedAt      DateTime @updatedAt
+
+  memberships    Membership[]
+
+  @@unique([tenantId, code])
+  @@index([tenantId, isActive])
+}
+
+model Membership {
+  id              String       @id @default(uuid())
+  tenantId        String
+  orgId           String
+  tierId          String
+  memberNo        String       @unique
+  status          MemberStatus @default(PENDING)
+  appliedAt       DateTime     @default(now())
+  approvedAt      DateTime?
+  approvedBy      String?
+  startDate       DateTime?
+  endDate         DateTime?
+  autoRenew       Boolean      @default(false)
+  renewalReminder Int          @default(30) // days before expiry
+  lastReminderSentAt DateTime? // Gap 9: deduplication guard for reminder job
+  suspendedAt     DateTime?
+  suspendReason   String?
+  terminatedAt    DateTime?
+  terminateReason String?
+  certFileKey     String?
+  digitalCardData Json?
+  remarks         String?
+  contactPersonId String?       // Optional: contact person from org who applied
+  createdAt       DateTime     @default(now())
+  updatedAt       DateTime     @updatedAt
+
+  organization    Organization    @relation(fields: [orgId], references: [id])
+  tier            MembershipTier  @relation(fields: [tierId], references: [id])
+  payments        MemberPayment[]
+  renewals        MembershipRenewal[]
+  certificates    MemberCertificate[]
+  cooApplications CooApplication[]  // P1-5: reverse relation
+
+  @@index([tenantId, status])
+  @@index([tenantId, orgId])
+  @@index([endDate, status])
+}
+
+model MembershipRenewal {
+  id           String        @id @default(uuid())
+  membershipId String
+  oldTierId    String?
+  newTierId    String
+  oldEndDate   DateTime
+  newEndDate   DateTime
+  feeAmount    Decimal       @db.Decimal(12,2)
+  currency     String
+  paymentId    String?
+  initiatedBy  String
+  completedAt  DateTime?
+  status       RenewalStatus @default(PENDING)
+  createdAt    DateTime      @default(now())
+
+  membership   Membership @relation(fields: [membershipId], references: [id])
+
+  @@index([membershipId])
+}
+
+model MemberCertificate {
+  id            String   @id @default(uuid())
+  membershipId  String
+  certificateNo String   @unique
+  issuedAt      DateTime @default(now())
+  validFrom     DateTime
+  validTo       DateTime
+  fileKey       String?
+  qrCode        String   // base64 PNG or URL
+  isRevoked     Boolean  @default(false)
+  revokedAt     DateTime?
+  revokedBy     String?
+  revokeReason  String?
+
+  membership    Membership @relation(fields: [membershipId], references: [id])
+
+  @@index([membershipId])
+}
+
+model MemberPayment {
+  id             String        @id @default(uuid())
+  membershipId   String
+  invoiceNo      String        @unique
+  amount         Decimal       @db.Decimal(12,2)
+  currency       String
+  tax            Decimal       @db.Decimal(12,2) @default(0)
+  totalAmount    Decimal       @db.Decimal(12,2)
+  purpose        PaymentPurpose
+  status         PaymentStatus @default(PENDING)
+  gateway        String?
+  gatewayRef     String?
+  paymentUrl     String?       // checkout URL from payment gateway
+  paidAt         DateTime?
+  refundedAt     DateTime?
+  refundAmount   Decimal?      @db.Decimal(12,2)
+  receiptFileKey String?
+  notes          String?
+  createdAt      DateTime      @default(now())
+
+  membership     Membership @relation(fields: [membershipId], references: [id])
+
+  @@index([membershipId])
+}
+
+enum MemberStatus {
+  PENDING
+  ACTIVE
+  SUSPENDED
+  EXPIRED
+  TERMINATED
+}
+
+enum RenewalStatus {
+  PENDING
+  PROCESSING
+  COMPLETED
+  FAILED
+}
+
+enum PaymentPurpose {
+  NEW_MEMBERSHIP
+  RENEWAL
+  UPGRADE
+}
+
+enum PaymentStatus {
+  PENDING
+  PAID
+  COMPLETED
+  FAILED
+  REFUNDED
+  CANCELLED
+}
+
+// CooApplication model is defined in the Module 3 section below
+
+
+model OrgAddress {
+  id          String      @id @default(uuid())
+  orgId       String
+  type        AddressType @default(REGISTERED)
+  line1       String
+  line2       String?
+  city        String
+  state       String?
+  postalCode  String
+  countryCode String
+  isPrimary   Boolean     @default(false)
+  createdAt   DateTime    @default(now())
+  updatedAt   DateTime    @updatedAt
+
+  organization Organization @relation(fields: [orgId], references: [id], onDelete: Cascade)
+}
+
+model ContactPerson {
+  id          String   @id @default(uuid())
+  orgId       String
+  salutation  String?
+  firstName   String
+  lastName    String
+  designation String?
+  email       String
+  phone       String?
+  mobile      String?
+  isPrimary   Boolean  @default(false)
+  isActive    Boolean  @default(true)
+  createdAt   DateTime @default(now())
+  updatedAt   DateTime @updatedAt
+
+  organization Organization @relation(fields: [orgId], references: [id], onDelete: Cascade)
+}
+
+model AuthorizedSignatory {
+  id              String    @id @default(uuid())
+  orgId           String
+  userId          String?
+  firstName       String
+  lastName        String
+  designation     String
+  email           String
+  nric            String?
+  passportNo      String?
+  signatureUrl    String?
+  isActive        Boolean   @default(true)
+  authorizedFrom  DateTime?
+  authorizedTo    DateTime?
+  certificateDn   String?
+  createdAt       DateTime  @default(now())
+  updatedAt       DateTime  @updatedAt
+
+  organization Organization @relation(fields: [orgId], references: [id], onDelete: Cascade)
+}
+
+model OrgDocument {
+  id           String     @id @default(uuid())
+  orgId        String
+  type         OrgDocType
+  name         String
+  fileKey      String
+  mimeType     String
+  sizeBytes    Int
+  checksum     String
+  isVerified   Boolean    @default(false)
+  verifiedAt   DateTime?
+  verifiedBy   String?
+  expiryDate   DateTime?
+  ocrData      Json?
+  version      Int        @default(1)
+  replacedById String?
+  uploadedBy   String
+  createdAt    DateTime   @default(now())
+
+  organization Organization @relation(fields: [orgId], references: [id], onDelete: Cascade)
+
+  @@index([orgId, type])
+}
+
+model KycRecord {
+  id              String    @id @default(uuid())
+  orgId           String
+  status          KycStatus @default(PENDING)
+  level           Int       @default(1)
+  reviewedBy      String?
+  reviewedAt      DateTime?
+  notes           String?
+  nextReviewAt    DateTime?
+  externalRef     String?
+  screeningResult Json?
+  amlResult       Json?
+  riskAssessment  Json?
+  createdAt       DateTime  @default(now())
+  updatedAt       DateTime  @updatedAt
+
+  organization Organization @relation(fields: [orgId], references: [id], onDelete: Cascade)
+
+  @@index([orgId, status])
+}
+
+model WatchlistEntry {
+  id           String        @id @default(uuid())
+  orgId        String?
+  userId       String?
+  type         WatchlistType
+  reason       String
+  source       String
+  addedBy      String
+  isActive     Boolean       @default(true)
+  expiresAt    DateTime?
+  createdAt    DateTime      @default(now())
+
+  organization Organization? @relation(fields: [orgId], references: [id])
+
+  @@index([orgId])
+  @@index([type, isActive])
+}
+
+model OrganizationUser {
+  id       String   @id @default(uuid())
+  userId   String
+  orgId    String
+  orgRole  OrgRole  @default(ORG_MEMBER)
+  isOwner  Boolean  @default(false)
+  joinedAt DateTime @default(now())
+
+  user         User         @relation(fields: [userId], references: [id], onDelete: Cascade)
+  organization Organization @relation(fields: [orgId], references: [id], onDelete: Cascade)
+
+  @@unique([userId, orgId])
+  @@index([orgId])
+  @@index([userId])
+}
+
+
+// ---- Gap P2 #9: Risk Score History (for RiskHistoryChart) ----
+model RiskScoreHistory {
+  id          String    @id @default(uuid())
+  orgId       String
+  riskScore   Float
+  riskLevel   RiskLevel
+  factors     Json      // snapshot of all 6 factor scores at calculation time
+  triggeredBy String?   // 'KYC_APPROVAL' | 'MANUAL' | 'SCHEDULED' | 'WATCHLIST_CHANGE'
+  actorId     String?
+  createdAt   DateTime  @default(now())
+
+  organization Organization @relation(fields: [orgId], references: [id], onDelete: Cascade)
+
+  @@index([orgId, createdAt])
+}
+
+// ============================================================
+// MODULE 3 — Dynamic COO Form Engine
+// ============================================================
+
+enum CooType {
+  FORM_D
+  FORM_E
+  FORM_AK
+  RCEP_COO
+  NON_PREFERENTIAL
+  CHAMBER_CERT
+  BACK_TO_BACK
+  MOVEMENT_CERT
+}
+
+enum FormStatus {
+  DRAFT
+  PUBLISHED
+  DEPRECATED
+}
+
+enum CooStatus {
+  DRAFT
+  SUBMITTED
+  PENDING_DOCS
+  UNDER_REVIEW
+  PENDING_APPROVAL
+  APPROVED
+  REJECTED
+  REWORK_REQUIRED
+  ISSUED
+  CANCELLED
+  REVOKED
+  AMENDED
+}
+
+enum FieldType {
+  TEXT
+  TEXTAREA
+  NUMBER
+  EMAIL
+  PHONE
+  DATE
+  DATETIME
+  DROPDOWN
+  MULTI_SELECT
+  RADIO
+  CHECKBOX
+  FILE_UPLOAD
+  TABLE_GRID
+  HS_CODE_SELECTOR
+  ADDRESS_BLOCK
+  COUNTRY_SELECTOR
+  CURRENCY
+  DECLARATION
+  SIGNATURE
+  STATIC_TEXT
+  DIVIDER
+}
+
+enum CooAppPriority {
+  NORMAL
+  URGENT
+  EXPRESS
+}
+
+// ── Form Template ──────────────────────────────────────────────
+model FormTemplate {
+  id               String     @id @default(uuid())
+  tenantId         String
+  code             String
+  cooType          CooType
+  name             String
+  description      String?
+  version          Int        @default(1)
+  status           FormStatus @default(DRAFT)
+  schema           Json       // Full JSON schema (sections + fields)
+  uiSchema         Json       // UI hints (layout, order, conditional rules)
+  defaultValues    Json?
+  validationRules  Json       // Cross-field validation rules
+  i18nKeys         Json?      // Translation key mapping
+  publishedAt      DateTime?
+  publishedBy      String?
+  deprecatedAt     DateTime?
+  isDefault        Boolean    @default(false)
+  previousVersionId String?
+  createdAt        DateTime   @default(now())
+  updatedAt        DateTime   @updatedAt
+
+  fields           FormField[]
+  versions         FormTemplateVersion[]
+  applications     CooApplication[]
+
+  @@unique([tenantId, code, version])
+  @@index([tenantId, cooType, status])
+}
+
+model FormTemplateVersion {
+  id         String   @id @default(uuid())
+  templateId String
+  version    Int
+  schema     Json
+  uiSchema   Json
+  changedBy  String
+  changeNote String?
+  createdAt  DateTime @default(now())
+
+  template   FormTemplate @relation(fields: [templateId], references: [id], onDelete: Cascade)
+
+  @@index([templateId, version])
+}
+
+model FormField {
+  id              String    @id @default(uuid())
+  templateId      String
+  parentFieldId   String?
+  fieldKey        String
+  fieldType       FieldType
+  label           Json      // { en: "Exporter Name", zh: "出口商名称" }
+  placeholder     Json?
+  helpText        Json?
+  isRequired      Boolean   @default(false)
+  isReadOnly      Boolean   @default(false)
+  isHidden        Boolean   @default(false)
+  sortOrder       Int       @default(0)
+  defaultValue    Json?
+  options         Json?     // For dropdown/checkbox: [{value, label}]
+  validations     Json?     // Field-level rules
+  conditionalLogic Json?    // Show/hide/require rules
+  dataSource      String?   // For HS code / dynamic lookups
+  gridConfig      Json?     // For TABLE_GRID columns config
+  fileConfig      Json?     // For FILE_UPLOAD (allowed types, max size)
+  autoFill        String?   // e.g. "org.legalName"
+  createdAt       DateTime  @default(now())
+  updatedAt       DateTime  @updatedAt
+
+  template  FormTemplate  @relation(fields: [templateId], references: [id], onDelete: Cascade)
+  parent    FormField?    @relation("NestedFields", fields: [parentFieldId], references: [id])
+  children  FormField[]   @relation("NestedFields")
+
+  @@index([templateId, sortOrder])
+}
+
+model FieldTemplate {
+  id          String    @id @default(uuid())
+  tenantId    String
+  name        String
+  description String?
+  fieldType   FieldType
+  config      Json      // Reusable field configuration
+  tags        String[]
+  isGlobal    Boolean   @default(false)
+  createdBy   String
+  createdAt   DateTime  @default(now())
+  updatedAt   DateTime  @updatedAt
+
+  @@index([tenantId, fieldType])
+}
+
+// ── COO Application ────────────────────────────────────────────
+model CooApplication {
+  id                  String         @id @default(uuid())
+  tenantId            String
+  orgId               String
+  membershipId        String
+  templateId          String
+  applicationNo       String         @unique
+  cooType             CooType
+  status              CooStatus      @default(DRAFT)
+  formData            Json           // Applicant-filled form values
+  draftData           Json?          // Auto-saved draft
+  draftSavedAt        DateTime?
+  submittedAt         DateTime?
+  submittedBy         String?
+  signatoryId         String?        // P1-3: authorized signatory UUID from org
+  currentStepId       String?
+  workflowInstanceId  String?
+  tradeInfo           Json?          // RVC / HS rule computation results
+  priority            CooAppPriority @default(NORMAL)
+  declarationAccepted Boolean        @default(false)
+  ipAddress           String?
+  userAgent           String?
+  createdAt           DateTime       @default(now())
+  updatedAt           DateTime       @updatedAt
+
+  organization  Organization    @relation(fields: [orgId], references: [id])
+  membership    Membership      @relation(fields: [membershipId], references: [id])  // P1-5
+  template      FormTemplate    @relation(fields: [templateId], references: [id])
+  documents     ApplicationDocument[]
+  dmsDocuments  Document[]
+  workflowSteps AppWorkflowStep[]
+  fees          ApplicationFee[]
+  certificates  CooCertificate[]                  // one-to-many: allows amendment chain
+
+  @@index([tenantId, status])
+  @@index([tenantId, orgId])
+  @@index([membershipId])
+  @@index([applicationNo])
+}
+
+model ApplicationDocument {
+  id            String   @id @default(uuid())
+  applicationId String
+  docType       String   // INVOICE | PACKING_LIST | BILL_OF_LADING | OTHER
+  fileKey       String   // Local disk path or S3/DO-Spaces key (storage-agnostic)
+  fileName      String
+  fileSize      Int?
+  mimeType      String?
+  uploadedBy    String
+  uploadedAt    DateTime @default(now())
+
+  application   CooApplication @relation(fields: [applicationId], references: [id], onDelete: Cascade)
+
+  @@index([applicationId])
+}
+
+model AppWorkflowStep {
+  id            String   @id @default(uuid())
+  applicationId String
+  stepCode      String   // e.g. "DOCUMENT_CHECK" | "COMPLIANCE_REVIEW"
+  stepName      String
+  status        String   @default("PENDING") // PENDING | IN_PROGRESS | COMPLETED | SKIPPED
+  assignedTo    String?
+  startedAt     DateTime?
+  completedAt   DateTime?
+  notes         String?
+  createdAt     DateTime @default(now())
+
+  application   CooApplication @relation(fields: [applicationId], references: [id], onDelete: Cascade)
+
+  @@index([applicationId])
+}
+
+model ApplicationFee {
+  id            String   @id @default(uuid())
+  applicationId String
+  feeType       String   // APPLICATION | URGENT | AMENDMENT
+  amount        Decimal  @db.Decimal(12, 2)
+  currency      String   @default("SGD")
+  status        String   @default("PENDING") // PENDING | PAID | WAIVED
+  invoiceNo     String?
+  paidAt        DateTime?
+  createdAt     DateTime @default(now())
+
+  application   CooApplication @relation(fields: [applicationId], references: [id], onDelete: Cascade)
+
+  @@index([applicationId])
+}
+
+// ── COO Certificate (stub — full implementation in Phase 3) ──
+// ============================================================
+// MODULE 7 — COO Certificate Generation Engine (Phase 2)
+// ============================================================
+
+model CertificateTemplate {
+  id              String         @id @default(uuid())
+  tenantId        String
+  cooType         CooType
+  name            String
+  description     String?
+  version         Int            @default(1)
+  status          TemplateStatus @default(DRAFT)
+  htmlTemplate    String         // Handlebars HTML template
+  cssStyles       String
+  pageConfig      Json           // Paper size, orientation, margins
+  qrConfig        Json           // QR placement, size, data format
+  barcodeConfig   Json?
+  watermarkConfig Json?
+  sealConfig      Json?          // Digital seal placement
+  signatoryConfig Json           // Signatory block config
+  i18nSupport     Boolean        @default(false)
+  languages       String[]       @default(["en"])
+  isDefault       Boolean        @default(false)
+  publishedAt     DateTime?
+  createdAt       DateTime       @default(now())
+  updatedAt       DateTime       @updatedAt
+
+  certificates    CooCertificate[]
+
+  @@index([tenantId, cooType, status])
+}
+
+model CooCertificate {
+  id                 String     @id @default(uuid())
+  tenantId           String
+  applicationId      String                        // No @unique — amended certs share same applicationId
+  templateId         String
+  certificateNo      String     @unique
+  serialNo           String     @unique
+  status             CertStatus @default(ISSUED)
+  issuedAt           DateTime   @default(now())
+  issuedBy           String
+  validFrom          DateTime
+  validTo            DateTime?
+  fileKey            String
+  fileKeyStamped     String?
+  thumbnailKey       String?
+  qrCodeData         String
+  qrCodeKey          String
+  barcodeValue       String?
+  digitalSignatureId String?
+  isLatest           Boolean    @default(true)     // true = current active cert for this application
+  isAmended          Boolean    @default(false)
+  amendmentOf        String?
+  amendmentReason    String?
+  isRevoked          Boolean    @default(false)
+  revokedAt          DateTime?
+  revokedBy          String?
+  revokeReason       String?
+  printCount         Int        @default(0)
+  downloadCount      Int        @default(0)
+  verificationCount  Int        @default(0)
+  language           String     @default("en")
+  createdAt          DateTime   @default(now())
+
+  application   CooApplication     @relation(fields: [applicationId], references: [id])
+  template      CertificateTemplate @relation(fields: [templateId], references: [id])
+  verifications CertVerification[]
+  printJobs     PrintJob[]
+
+  @@index([tenantId, status])
+  @@index([tenantId, templateId])
+  @@index([applicationId, isLatest])              // fast lookup for current cert
+}
+
+model CertVerification {
+  id            String       @id @default(uuid())
+  certificateId String?
+  certificateNo String
+  verifiedAt    DateTime     @default(now())
+  verifierIp    String
+  verifierAgent String?
+  method        VerifyMethod
+  result        VerifyResult
+  resultDetail  Json?
+  isPublic      Boolean      @default(true)
+
+  certificate   CooCertificate? @relation(fields: [certificateId], references: [id])
+
+  @@index([certificateNo])
+  @@index([certificateId])
+}
+
+model PrintJob {
+  id            String      @id @default(uuid())
+  certificateId String
+  requestedBy   String
+  copies        Int         @default(1)
+  purpose       String?
+  status        PrintStatus @default(QUEUED)
+  printedAt     DateTime?
+  createdAt     DateTime    @default(now())
+
+  certificate   CooCertificate @relation(fields: [certificateId], references: [id])
+
+  @@index([certificateId])
+}
+
+// Serial number counter — one row per tenant+cooType+year
+model CertificateCounter {
+  id          String @id @default(uuid())
+  tenantId    String
+  cooType     String
+  year        Int
+  lastSeq     Int    @default(0)
+
+  @@unique([tenantId, cooType, year])
+}
+
+enum CertStatus {
+  ISSUED
+  AMENDED
+  REVOKED
+  EXPIRED
+}
+
+enum TemplateStatus {
+  DRAFT
+  PUBLISHED
+  DEPRECATED
+}
+
+enum VerifyMethod {
+  QR_SCAN
+  CERT_NO_LOOKUP
+  API
+}
+
+enum VerifyResult {
+  VALID
+  INVALID
+  REVOKED
+  EXPIRED
+  NOT_FOUND
+}
+
+enum PrintStatus {
+  QUEUED
+  PRINTING
+  DONE
+  FAILED
+}
+
+// ============================================================
+// MODULE 8 — Digital Signature & Security (Phase 2)
+// ============================================================
+
+enum CertType {
+  PERSONAL_SIGNING
+  ORG_SIGNING
+  ESEAL
+  SERVER
+}
+
+model DigitalSignature {
+  id                  String    @id @default(uuid())
+  tenantId            String
+  entityType          String    // "COO_CERTIFICATE" | "MEMBERSHIP_CERT"
+  entityId            String
+  signerUserId        String?
+  signerOrgId         String?
+  signerName          String
+  signerDn            String    // X.509 Distinguished Name
+  certificateSerial   String
+  issuerDn            String
+  algorithm           String    // "SHA256withRSA"
+  signatureValue      String    @db.Text  // Base64 encoded signature
+  signatureHash       String
+  timestamp           DateTime
+  timestampToken      String?   @db.Text  // RFC 3161 TST
+  timestampSource     String?             // TSA URL or "LOCAL"
+  pdfSignedKey        String?             // Signed PDF storage key
+  isValid             Boolean   @default(true)
+  verifiedAt          DateTime?
+  verificationResult  Json?
+  revokedAt           DateTime?
+  revokeReason        String?
+  ltvData             Json?     // Long-term validation data (OCSP, CRL)
+  createdAt           DateTime  @default(now())
+
+  @@index([entityType, entityId])
+  @@index([tenantId])
+}
+
+model SigningCertificate {
+  id            String    @id @default(uuid())
+  tenantId      String
+  orgId         String?
+  userId        String?
+  type          CertType
+  subjectDn     String
+  issuerDn      String
+  serialNumber  String
+  algorithm     String    @default("SHA256withRSA")
+  publicKeyPem  String    @db.Text
+  privateKeyPem String?   @db.Text   // Stored encrypted (Phase 2: plaintext; Phase 3: HSM ref)
+  thumbprint    String    @unique
+  validFrom     DateTime
+  validTo       DateTime
+  isRevoked     Boolean   @default(false)
+  ocspUrl       String?
+  crlUrl        String?
+  issuedBy      String    // CA name or "SELF_SIGNED"
+  isDefault     Boolean   @default(false)
+  createdAt     DateTime  @default(now())
+
+  @@index([tenantId, thumbprint])
+  @@index([tenantId, isDefault])
+}
+
+// ============================================================
+// MODULE 4 — Workflow / BPMN Engine (Phase 2)
+// ============================================================
+
+enum WfStatus {
+  DRAFT
+  PUBLISHED
+  DEPRECATED
+}
+
+enum WfInstanceStatus {
+  ACTIVE
+  COMPLETED
+  CANCELLED
+  SUSPENDED
+}
+
+enum StepType {
+  START
+  END
+  REVIEW
+  APPROVAL
+  REJECTION
+  REWORK
+  PARALLEL_GATEWAY
+  EXCLUSIVE_GATEWAY
+  SYSTEM_TASK
+  NOTIFICATION
+  TIMER
+}
+
+enum TaskStatus {
+  PENDING
+  ACTIVE
+  IN_PROGRESS
+  COMPLETED
+  SKIPPED
+  ESCALATED
+}
+
+enum TaskPriority {
+  LOW
+  NORMAL
+  HIGH
+  URGENT
+}
+
+enum TaskAction {
+  APPROVE
+  REJECT
+  REWORK
+  REQUEST_INFO
+  DELEGATE
+  ESCALATE
+  REASSIGN
+}
+
+enum AssigneeType {
+  USER
+  ROLE
+  QUEUE
+}
+
+model WorkflowDefinition {
+  id               String    @id @default(uuid())
+  tenantId         String
+  code             String
+  name             String
+  description      String?
+  version          Int       @default(1)
+  cooType          CooType?
+  bpmnXml          String?   @db.Text // BPMN 2.0 XML definition
+  bpmnJson         Json?     // Parsed BPMN for engine consumption
+  status           WfStatus  @default(DRAFT)
+  isDefault        Boolean   @default(false)
+  slaConfig        Json?     // SLA per step configuration
+  escalationConfig Json?     // Escalation rules
+  publishedAt      DateTime?
+  publishedBy      String?
+  createdAt        DateTime  @default(now())
+  updatedAt        DateTime  @updatedAt
+
+  steps     WorkflowStep[]
+  instances WorkflowInstance[]
+  versions  WorkflowDefinitionVersion[]
+
+  @@unique([tenantId, code, version])
+  @@index([tenantId, status])
+  @@index([tenantId, isDefault])
+}
+
+model WorkflowStep {
+  id              String    @id @default(uuid())
+  definitionId    String
+  stepKey         String
+  stepType        StepType
+  name            String
+  description     String?
+  roleIds         String[]  // Roles that can action this step
+  isParallel      Boolean   @default(false)
+  isOptional      Boolean   @default(false)
+  slaHours        Int?      // SLA in hours (null = no SLA)
+  escalationHours Int?      // Hours before escalation
+  escalateToRoles String[]
+  allowDelegation Boolean   @default(true)
+  formSchema      Json?     // Additional fields for this step
+  sortOrder       Int
+  bpmnElementId   String?   // Reference to BPMN element ID
+  nextStepKey     String?   // Default next step
+  conditionalNext Json?     // [{condition, nextStepKey}] for gateway routing
+
+  definition WorkflowDefinition @relation(fields: [definitionId], references: [id], onDelete: Cascade)
+
+  @@index([definitionId, sortOrder])
+}
+
+model WorkflowDefinitionVersion {
+  id           String   @id @default(uuid())
+  definitionId String
+  version      Int
+  bpmnXml      String?  @db.Text
+  bpmnJson     Json?
+  steps        Json     // Snapshot of steps at publish time
+  publishedAt  DateTime @default(now())
+  publishedBy  String?
+  changeNote   String?
+
+  definition WorkflowDefinition @relation(fields: [definitionId], references: [id], onDelete: Cascade)
+
+  @@index([definitionId, version])
+}
+
+model WorkflowInstance {
+  id           String           @id @default(uuid())
+  tenantId     String
+  definitionId String
+  entityType   String           @default("COO_APPLICATION")
+  entityId     String           // CooApplication.id
+  status       WfInstanceStatus @default(ACTIVE)
+  currentStepKey String?
+  startedAt    DateTime         @default(now())
+  completedAt  DateTime?
+  duration     Int?             // minutes
+  variables    Json             @default("{}")
+  history      Json             @default("[]")
+
+  definition  WorkflowDefinition @relation(fields: [definitionId], references: [id])
+  tasks       WorkflowTask[]
+  transitions WorkflowTransition[]
+
+  @@index([entityId])
+  @@index([tenantId, status])
+}
+
+model WorkflowTask {
+  id             String       @id @default(uuid())
+  instanceId     String
+  stepKey        String
+  stepName       String
+  stepType       StepType
+  assigneeId     String?
+  assigneeType   AssigneeType @default(ROLE)
+  roleIds        String[]
+  status         TaskStatus   @default(PENDING)
+  priority       TaskPriority @default(NORMAL)
+  dueAt          DateTime?
+  slaBreachedAt  DateTime?
+  isSlaBreached  Boolean      @default(false)
+  startedAt      DateTime?
+  completedAt    DateTime?
+  completedBy    String?
+  action         TaskAction?
+  remarks        String?
+  delegatedTo    String?
+  delegatedAt    DateTime?
+  delegateReason String?
+  formData       Json?        // Step-specific form data submitted by officer
+  metadata       Json?
+  createdAt      DateTime     @default(now())
+
+  instance    WorkflowInstance   @relation(fields: [instanceId], references: [id])
+  transitions WorkflowTransition[]
+
+  @@index([instanceId])
+  @@index([assigneeId, status])
+  @@index([dueAt, isSlaBreached])
+}
+
+model WorkflowTransition {
+  id          String     @id @default(uuid())
+  instanceId  String
+  fromTaskId  String?
+  toStepKey   String?
+  action      TaskAction
+  performedBy String
+  remarks     String?
+  ruleResults Json?      // Rule engine evaluation results snapshot
+  createdAt   DateTime   @default(now())
+
+  instance WorkflowInstance @relation(fields: [instanceId], references: [id])
+  fromTask WorkflowTask?    @relation(fields: [fromTaskId], references: [id])
+
+  @@index([instanceId])
+}
+
+model DelegationRule {
+  id          String   @id @default(uuid())
+  tenantId    String
+  userId      String   // Delegator
+  delegateeId String   // Who receives tasks
+  roleIds     String[]
+  startAt     DateTime
+  endAt       DateTime
+  reason      String?
+  isActive    Boolean  @default(true)
+  createdAt   DateTime @default(now())
+
+  @@index([tenantId, userId, isActive])
+  @@index([tenantId, delegateeId, isActive])
+}
+
+// ============================================================
+// MODULE 5 — Rules Engine (Phase 2)
+// ============================================================
+
+enum RuleSetType {
+  ORIGIN_VALIDATION
+  RVC_CALCULATION
+  AUTO_APPROVAL
+  FEE_CALCULATION
+  ROUTING
+}
+
+enum RuleStatus {
+  DRAFT
+  ACTIVE
+  DEPRECATED
+}
+
+enum CtcLevel {
+  CC   // Change in Chapter
+  CS   // Change in Subheading
+  CH   // Change in Heading
+}
+
+enum RvcMethod {
+  BUILD_DOWN
+  BUILD_UP
+  NET_COST
+}
+
+enum CountryRuleStatus {
+  OPEN
+  RESTRICTED
+  EMBARGO
+  SUSPENDED
+}
+
+model RuleSet {
+  id          String      @id @default(uuid())
+  tenantId    String
+  code        String
+  name        String
+  description String?
+  type        RuleSetType
+  version     Int         @default(1)
+  status      RuleStatus  @default(DRAFT)
+  dmnXml      String?     @db.Text
+  rules       Json        @default("[]")
+  publishedAt DateTime?
+  createdAt   DateTime    @default(now())
+  updatedAt   DateTime    @updatedAt
+
+  ruleEntries RuleEntry[]
+
+  @@unique([tenantId, code, version])
+  @@index([tenantId, type, status])
+}
+
+model RuleEntry {
+  id          String   @id @default(uuid())
+  ruleSetId   String
+  priority    Int      // Lower number = higher priority
+  name        String
+  description String?
+  conditions  Json     // Array of condition objects
+  actions     Json     // Array of action objects
+  isActive    Boolean  @default(true)
+  metadata    Json?
+
+  ruleSet RuleSet @relation(fields: [ruleSetId], references: [id], onDelete: Cascade)
+
+  @@index([ruleSetId, priority])
+}
+
+model HsCodeRule {
+  id             String    @id @default(uuid())
+  tenantId       String
+  tradeAgreement String    // "ASEAN_ATIGA", "RCEP", "CSFTA", etc.
+  hsChapter      String    // 2-digit chapter, e.g. "61"
+  hsCode         String?   // Full HS code, null = chapter-level rule
+  description    String?
+  originCriteria String[]  // ["WO", "CTC", "RVC"]
+  rvcThreshold   Float?    // Min RVC % required
+  ctcLevel       CtcLevel?
+  psrRule        String?   // Product Specific Rule text
+  exceptionRule  String?
+  effectiveFrom  DateTime
+  effectiveTo    DateTime?
+  sourceDocument String?   // Reference to official rule document
+  createdAt      DateTime  @default(now())
+  updatedAt      DateTime  @updatedAt
+
+  @@unique([tenantId, tradeAgreement, hsCode])
+  @@index([tenantId, tradeAgreement, hsChapter])
+  @@index([tenantId, tradeAgreement, hsCode])    // spec-prescribed fast lookup index
+}
+
+model CountryRule {
+  id               String            @id @default(uuid())
+  tenantId         String
+  fromCountry      String
+  toCountry        String
+  tradeAgreement   String?
+  status           CountryRuleStatus @default(OPEN)
+  restrictions     Json?             // Embargo/sanctions details
+  preferentialRate Decimal?          @db.Decimal(6, 4)
+  effectiveFrom    DateTime
+  effectiveTo      DateTime?
+  notes            String?
+  createdAt        DateTime          @default(now())
+  updatedAt        DateTime          @updatedAt
+
+  @@unique([tenantId, fromCountry, toCountry, tradeAgreement])
+  @@index([tenantId, fromCountry, toCountry])
+}
+
+model RvcCalculation {
+  id               String   @id @default(uuid())
+  applicationId    String
+  itemNo           Int
+  hsCode           String
+  method           RvcMethod
+  fobValue         Decimal  @db.Decimal(15, 2)
+  cifValue         Decimal? @db.Decimal(15, 2)
+  nonOrigMaterials Decimal  @db.Decimal(15, 2)
+  origMaterials    Decimal  @db.Decimal(15, 2)
+  rvcPercentage    Decimal  @db.Decimal(6, 4)
+  requiredRvc      Decimal  @db.Decimal(6, 4)
+  isPassed         Boolean
+  calculationLog   Json
+  createdAt        DateTime @default(now())
+
+  @@index([applicationId])
+}
+
+// ============================================================
+// MODULE 6 — Document Management System (Phase 2)
+// ============================================================
+
+model Document {
+  id               String    @id @default(uuid())
+  tenantId         String
+  orgId            String?
+  applicationId    String?
+  type             DocType
+  subType          String?
+  name             String
+  originalName     String
+  description      String?
+  fileKey          String
+  mimeType         String
+  sizeBytes        BigInt
+  checksum         String
+  isEncrypted      Boolean   @default(true)
+  encryptionKeyId  String?
+  version          Int       @default(1)
+  status           DocStatus @default(ACTIVE)
+  isVirusSafe      Boolean?
+  virusScanAt      DateTime?
+  virusScanResult  Json?
+  ocrStatus        OcrStatus @default(PENDING)
+  ocrText          String?
+  ocrData          Json?
+  ocrConfidence    Float?
+  aiClassification String?
+  duplicateOf      String?
+  tags             String[]
+  metadata         Json      @default("{}")
+  retentionPolicy  String?
+  retainUntil      DateTime?
+  uploadedBy       String
+  createdAt        DateTime  @default(now())
+  updatedAt        DateTime  @updatedAt
+  deletedAt        DateTime?
+
+  application      CooApplication?   @relation(fields: [applicationId], references: [id])
+  versions         DocumentVersion[]
+  accessLogs       DocumentAccess[]
+
+  @@index([tenantId, applicationId])
+  @@index([tenantId, type, status])
+  @@index([tenantId, checksum])
+}
+
+model DocumentVersion {
+  id          String   @id @default(uuid())
+  documentId  String
+  version     Int
+  fileKey     String
+  sizeBytes   BigInt
+  checksum    String
+  uploadedBy  String
+  changeNote  String?
+  createdAt   DateTime @default(now())
+
+  document    Document @relation(fields: [documentId], references: [id])
+
+  @@index([documentId])
+}
+
+model DocumentAccess {
+  id          String    @id @default(uuid())
+  documentId  String
+  userId      String
+  action      DocAction
+  ipAddress   String?
+  userAgent   String?
+  createdAt   DateTime  @default(now())
+
+  document    Document @relation(fields: [documentId], references: [id])
+
+  @@index([documentId])
+  @@index([userId])
+}
+
+enum DocType {
+  INVOICE
+  PACKING_LIST
+  BL_AWB
+  CUSTOMS_DECL
+  MANUFACTURING_DECL
+  SUPPLIER_DECL
+  IMPORT_PERMIT
+  EXPORT_LICENSE
+  TEST_REPORT
+  CERTIFICATE_ANALYSIS
+  BUSINESS_REG
+  MEMBERSHIP_CERT
+  COO_CERT
+  OTHER
+}
+
+enum DocStatus {
+  ACTIVE
+  ARCHIVED
+  DELETED
+  REPLACED
+}
+
+enum OcrStatus {
+  PENDING
+  PROCESSING
+  COMPLETED
+  FAILED
+  SKIPPED
+}
+
+enum DocAction {
+  VIEW
+  DOWNLOAD
+  UPLOAD
+  REPLACE
+  DELETE
+  SHARE
+}
+
+// ============================================================
+// MODULE 9 — Public Verification Portal (Phase 4)
+// ============================================================
+
+enum FraudAlertType {
+  DUPLICATE_CLAIM
+  HIGH_FREQUENCY_SCAN
+  INVALID_QR
+  REVOKED_IN_USE
+  TAMPERED_DATA
+}
+
+enum AlertSeverity {
+  LOW
+  MEDIUM
+  HIGH
+  CRITICAL
+}
+
+enum AlertStatus {
+  OPEN
+  INVESTIGATING
+  RESOLVED
+  DISMISSED
+}
+
+model PublicVerificationLog {
+  id            String       @id @default(uuid())
+  certificateNo String
+  certificateId String?
+  verifiedAt    DateTime     @default(now())
+  ipAddress     String
+  userAgent     String?
+  country       String?
+  method        VerifyMethod
+  result        VerifyResult
+  isSuspicious  Boolean      @default(false)
+  fraudFlags    String[]
+
+  @@index([certificateNo])
+  @@index([ipAddress, verifiedAt])
+}
+
+model FraudAlert {
+  id             String         @id @default(uuid())
+  tenantId       String
+  certificateNo  String?
+  alertType      FraudAlertType
+  severity       AlertSeverity
+  description    String
+  evidenceData   Json
+  status         AlertStatus    @default(OPEN)
+  investigatedBy String?
+  resolution     String?
+  resolvedAt     DateTime?
+  createdAt      DateTime       @default(now())
+
+  @@index([tenantId, status])
+  @@index([tenantId, alertType])
+  @@index([certificateNo])
+}
+
+// ============================================================
+// MODULE 10 — Payment & Billing (Phase 4)
+// ============================================================
+
+enum InvoiceType {
+  MEMBERSHIP
+  COO_APPLICATION
+  AMENDMENT
+  REINSTATEMENT
+}
+
+enum InvoiceStatus {
+  PENDING
+  PAID
+  OVERDUE
+  CANCELLED
+  VOIDED
+}
+
+enum PaymentMethod {
+  CARD
+  PAYNOW
+  GIRO
+  BANK_TRANSFER
+  CREDIT_ACCOUNT
+  CHEQUE
+}
+
+
+enum RefundStatus {
+  PENDING
+  APPROVED
+  PROCESSED
+  REJECTED
+}
+
+enum CreditTxType {
+  DEPOSIT
+  WITHDRAWAL
+  ADJUSTMENT
+  REVERSAL
+}
+
+model FeeSchedule {
+  id            String    @id @default(uuid())
+  tenantId      String
+  code          String
+  name          String
+  cooType       CooType?
+  tierLevel     Int?
+  baseAmount    Decimal   @db.Decimal(12,2)
+  currency      String    @default("SGD")
+  taxRate       Decimal   @db.Decimal(5,4) @default(0.09)
+  isActive      Boolean   @default(true)
+  effectiveFrom DateTime
+  effectiveTo   DateTime?
+  rules         Json?     // Tiered/conditional pricing rules
+  createdAt     DateTime  @default(now())
+  updatedAt     DateTime  @updatedAt
+
+  @@unique([tenantId, code])
+  @@index([tenantId, isActive])
+  @@index([tenantId, cooType])
+}
+
+model Invoice {
+  id             String        @id @default(uuid())
+  tenantId       String
+  orgId          String
+  invoiceNo      String        @unique
+  type           InvoiceType
+  referenceId    String        // membershipId or applicationId
+  referenceType  String        // "MEMBERSHIP" | "APPLICATION"
+  lineItems      Json          // Array of {description, qty, unitPrice, amount}
+  subtotal       Decimal       @db.Decimal(12,2)
+  taxAmount      Decimal       @db.Decimal(12,2)
+  discountAmount Decimal       @db.Decimal(12,2) @default(0)
+  totalAmount    Decimal       @db.Decimal(12,2)
+  currency       String        @default("SGD")
+  status         InvoiceStatus @default(PENDING)
+  dueDate        DateTime
+  paidAt         DateTime?
+  paymentId      String?
+  notes          String?
+  pdfFileKey     String?
+  createdAt      DateTime      @default(now())
+  updatedAt      DateTime      @updatedAt
+
+  payments    Payment[]
+  creditNotes CreditNote[]
+
+  @@index([tenantId, status])
+  @@index([tenantId, orgId])
+  @@index([referenceId, referenceType])
+}
+
+model Payment {
+  id              String        @id @default(uuid())
+  tenantId        String
+  orgId           String
+  invoiceId       String?
+  paymentNo       String        @unique
+  amount          Decimal       @db.Decimal(12,2)
+  currency        String
+  method          PaymentMethod
+  gateway         String        // "STRIPE" | "PAYNOW" | "GIRO" | "CREDIT_ACCOUNT"
+  gatewayTxnId    String?
+  gatewayRef      String?
+  gatewayResponse Json?
+  status          PaymentStatus @default(PENDING)
+  paidAt          DateTime?
+  failureReason   String?
+  receiptNo       String?
+  receiptFileKey  String?
+  createdAt       DateTime      @default(now())
+  updatedAt       DateTime      @updatedAt
+
+  invoice Invoice? @relation(fields: [invoiceId], references: [id])
+  refunds Refund[]
+
+  @@index([tenantId, status])
+  @@index([tenantId, orgId])
+  @@index([invoiceId])
+  @@index([gatewayTxnId])
+}
+
+model Refund {
+  id          String       @id @default(uuid())
+  paymentId   String
+  refundNo    String       @unique
+  amount      Decimal      @db.Decimal(12,2)
+  reason      String
+  status      RefundStatus @default(PENDING)
+  gatewayRef  String?
+  approvedBy  String?
+  processedAt DateTime?
+  createdAt   DateTime     @default(now())
+
+  payment Payment @relation(fields: [paymentId], references: [id])
+
+  @@index([paymentId])
+}
+
+model CreditNote {
+  id           String   @id @default(uuid())
+  invoiceId    String
+  orgId        String
+  creditNoteNo String   @unique
+  amount       Decimal  @db.Decimal(12,2)
+  reason       String
+  issuedAt     DateTime @default(now())
+  expiresAt    DateTime?
+  isUsed       Boolean  @default(false)
+  usedAmount   Decimal  @db.Decimal(12,2) @default(0)
+  usedAt       DateTime?
+
+  invoice Invoice @relation(fields: [invoiceId], references: [id])
+
+  @@index([invoiceId])
+  @@index([orgId])
+}
+
+model CreditAccount {
+  id           String             @id @default(uuid())
+  tenantId     String
+  orgId        String             @unique
+  balance      Decimal            @db.Decimal(15,2) @default(0)
+  currency     String             @default("SGD")
+  creditLimit  Decimal            @db.Decimal(15,2) @default(0)
+  createdAt    DateTime           @default(now())
+  updatedAt    DateTime           @updatedAt
+
+  transactions CreditTransaction[]
+
+  @@index([tenantId])
+}
+
+model CreditTransaction {
+  id          String       @id @default(uuid())
+  accountId   String
+  type        CreditTxType
+  amount      Decimal      @db.Decimal(15,2)
+  balance     Decimal      @db.Decimal(15,2)
+  reference   String?
+  description String
+  createdAt   DateTime     @default(now())
+
+  account CreditAccount @relation(fields: [accountId], references: [id])
+
+  @@index([accountId, createdAt])
+}
+
+
+// ============================================================
+// MODULE 11 — Notifications & Communication (Phase 4)
+// ============================================================
+
+model NotificationTemplate {
+  id        String            @id @default(uuid())
+  tenantId  String
+  code      String
+  event     NotificationEvent
+  channel   NotifChannel
+  subject   Json?             // { en: "...", zh: "..." }
+  bodyHtml  Json?             // { en: "Handlebars HTML", zh: "..." }
+  bodySms   Json?
+  bodyPush  Json?
+  isActive  Boolean           @default(true)
+  variables String[]          // Expected Handlebars variables
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@unique([tenantId, code, channel])
+  @@index([tenantId, event, channel])
+}
+
+model Notification {
+  id            String            @id @default(uuid())
+  tenantId      String
+  userId        String?
+  orgId         String?
+  channel       NotifChannel
+  event         NotificationEvent
+  recipient     String            // email / phone / device token / userId for IN_APP
+  subject       String?
+  body          String            @db.Text
+  status        NotifStatus       @default(PENDING)
+  attempts      Int               @default(0)
+  sentAt        DateTime?
+  readAt        DateTime?
+  failureReason String?
+  metadata      Json?
+  externalId    String?           // Provider message ID (SES MessageId, Twilio SID, etc.)
+
+  createdAt DateTime @default(now())
+
+  @@index([userId, status])
+  @@index([tenantId, createdAt, status])
+  @@index([userId, channel, readAt])
+}
+
+enum NotificationEvent {
+  USER_REGISTERED
+  USER_MFA_OTP
+  PASSWORD_RESET
+  MEMBERSHIP_APPLIED
+  MEMBERSHIP_APPROVED
+  MEMBERSHIP_REJECTED
+  MEMBERSHIP_EXPIRY_REMINDER
+  MEMBERSHIP_EXPIRED
+  COO_SUBMITTED
+  COO_APPROVED
+  COO_REJECTED
+  COO_ISSUED
+  COO_REWORK_REQUIRED
+  PAYMENT_RECEIVED
+  PAYMENT_FAILED
+  DOCUMENT_REQUIRED
+  SLA_BREACHED
+  TASK_ASSIGNED
+  CERTIFICATE_REVOKED
+  KYC_APPROVED
+  KYC_REJECTED
+}
+
+enum NotifChannel {
+  EMAIL
+  SMS
+  PUSH
+  IN_APP
+  WHATSAPP
+}
+
+enum NotifStatus {
+  PENDING
+  SENT
+  READ
+  FAILED
+  CANCELLED
+}
+
+// ============================================================
+// MODULE 14 — Integration Layer (Phase 6)
+// ============================================================
+
+enum IntegrationType {
+  CUSTOMS_SYSTEM
+  ERP_SAP
+  ERP_ORACLE
+  SHIPPING_SYSTEM
+  BANKING
+  ASEAN_SW
+  TRADE_MINISTRY
+}
+
+enum BatchJobType {
+  IMPORT_APPLICATIONS
+  EXPORT_CERTIFICATES
+  IMPORT_HS_CODES
+  EXPORT_REPORT
+}
+
+enum BatchJobStatus {
+  QUEUED
+  RUNNING
+  COMPLETED
+  FAILED
+  CANCELLED
+}
+
+enum DeliveryStatus {
+  PENDING
+  DELIVERED
+  FAILED
+}
+
+model WebhookEndpoint {
+  id          String            @id @default(uuid())
+  tenantId    String
+  url         String
+  events      NotificationEvent[]
+  secret      String            // HMAC-SHA256 signing secret (stored encrypted)
+  isActive    Boolean           @default(true)
+  headers     Json?             // Custom request headers e.g. {"X-Api-Key": "..."}
+  retryPolicy Json              @default("{\"maxAttempts\":3,\"backoffSeconds\":60}")
+  description String?
+  createdAt   DateTime          @default(now())
+  updatedAt   DateTime          @updatedAt
+
+  deliveries WebhookDelivery[]
+
+  @@index([tenantId, isActive])
+  @@index([tenantId])
+}
+
+model WebhookDelivery {
+  id          String         @id @default(uuid())
+  endpointId  String
+  event       String
+  payload     Json
+  httpStatus  Int?
+  response    String?        @db.Text
+  attempt     Int            @default(1)
+  deliveredAt DateTime?
+  nextRetryAt DateTime?
+  status      DeliveryStatus @default(PENDING)
+  durationMs  Int?           // Round-trip time in milliseconds
+  createdAt   DateTime       @default(now())
+
+  endpoint WebhookEndpoint @relation(fields: [endpointId], references: [id], onDelete: Cascade)
+
+  @@index([endpointId, status])
+  @@index([endpointId, createdAt])
+  @@index([status, nextRetryAt])
+}
+
+model IntegrationConfig {
+  id         String          @id @default(uuid())
+  tenantId   String
+  type       IntegrationType
+  name       String
+  config     Json            // Encrypted connection config (host, port, credentials, etc.)
+  isActive   Boolean         @default(true)
+  lastSyncAt DateTime?
+  syncStatus String?         // "OK" | "ERROR" | "PENDING"
+  syncError  String?         // Last error message if syncStatus=ERROR
+  createdAt  DateTime        @default(now())
+  updatedAt  DateTime        @updatedAt
+
+  @@unique([tenantId, type])
+  @@index([tenantId, isActive])
+}
+
+model BatchJob {
+  id           String         @id @default(uuid())
+  tenantId     String
+  type         BatchJobType
+  status       BatchJobStatus @default(QUEUED)
+  inputKey     String?        // S3/MinIO object key for input file
+  outputKey    String?        // S3/MinIO object key for output file
+  totalRecords Int?
+  processed    Int            @default(0)
+  succeeded    Int            @default(0)
+  failed       Int            @default(0)
+  errors       Json?          // Array of {row, message} error details
+  startedAt    DateTime?
+  completedAt  DateTime?
+  createdBy    String
+  createdAt    DateTime       @default(now())
+
+  @@index([tenantId, status])
+  @@index([tenantId, type])
+  @@index([tenantId, createdAt])
+}

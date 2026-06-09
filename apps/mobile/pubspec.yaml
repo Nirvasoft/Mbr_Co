@@ -1,0 +1,86 @@
+name: member_coo_mobile
+description: COO System Mobile Application — Chamber of Commerce Certificate of Origin
+
+publish_to: 'none'
+version: 1.0.0+1
+
+environment:
+  sdk: '>=3.0.0 <4.0.0'
+
+dependencies:
+  flutter:
+    sdk: flutter
+  flutter_localizations:
+    sdk: flutter
+
+  # State management
+  flutter_bloc: ^8.1.6
+  equatable: ^2.0.5
+
+  # Navigation
+  go_router: ^14.6.3
+
+  # HTTP & API
+  dio: ^5.7.0
+  pretty_dio_logger: ^1.4.0
+
+  # Secure token storage
+  flutter_secure_storage: ^9.2.2
+
+  # Offline database (Drift / SQLite)
+  drift: ^2.20.3
+  sqlite3_flutter_libs: ^0.5.28
+  path_provider: ^2.1.5
+  path: ^1.9.0
+
+  # Data models
+  freezed_annotation: ^2.4.4
+  json_annotation: ^4.9.0
+
+  # QR scanning — ZXing C++ (no Google ML Kit / no CocoaPods CDN needed)
+  flutter_zxing: ^1.8.2
+
+  # PDF viewer — lightweight WebView-based (no Syncfusion CDN pod)
+  flutter_pdfview: ^1.3.2
+
+  # PDF share & download
+  share_plus: ^10.1.3
+  open_file: ^3.5.10
+  permission_handler: ^11.3.1
+
+  # Biometric authentication
+  local_auth: ^2.3.0
+
+  # Firebase / FCM — add back when google-services.json + GoogleService-Info.plist are configured
+  # firebase_core: ^3.8.1
+  # firebase_messaging: ^15.1.5
+  # flutter_local_notifications: ^17.2.4
+
+  # Images & icons
+  cached_network_image: ^3.4.1
+  flutter_svg: ^2.0.16
+
+  # Utilities
+  intl: ^0.20.0
+  collection: ^1.18.0
+  uuid: ^4.5.1
+  timeago: ^3.7.0
+  url_launcher: ^6.3.1
+  image_picker: ^1.1.2
+  file_picker: ^8.1.7
+
+dev_dependencies:
+  flutter_test:
+    sdk: flutter
+  flutter_lints: ^4.0.0
+
+  # Code generation
+  build_runner: ^2.4.13
+  drift_dev: ^2.20.3
+  freezed: ^2.5.2
+  json_serializable: ^6.8.0
+
+flutter:
+  uses-material-design: true
+  generate: true                  # enables l10n generation
+  # assets and fonts can be added here once files are placed in assets/ directory
